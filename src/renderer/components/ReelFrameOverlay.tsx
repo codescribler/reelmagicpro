@@ -4,6 +4,7 @@ import { useProjectStore } from '../state/projectStore';
 import { useSettings } from '../state/settings';
 import { smoothPath, decimatePath } from '../state/markerPosition';
 import { clampPlayhead, frameStepSeconds, snapToFrame, keyToNudgeDelta } from '../state/playhead';
+import { ReelFramingCapture } from '../state/reelFramingCapture';
 
 // Reel-framing workflow (mirrors TrackMarkerOverlay, horizontal-only):
 //   1) Mount in 'frame-reel' mode. Video paused at clip.in.
@@ -11,12 +12,15 @@ import { clampPlayhead, frameStepSeconds, snapToFrame, keyToNudgeDelta } from '.
 //      square region is clear; the cropped-out sides are dimmed.
 //   3) First click: record a starting pan point, play at the tracking rate,
 //      sample cursor X every animation frame.
-//   4) Second click (or playback reaching clip.out): smooth + decimate the
-//      path, save it as clip.reelFraming, exit to clip mode, auto-replay.
+//   4) Continue through the optional skill replay. At the end (or second click),
+//      save each section's framing, exit to clip mode and replay the full clip.
 export function ReelFrameOverlay({
-  clip, videoRef, sourceWidth, sourceHeight, displayWidth, displayHeight,
+  clip, playbackClip, playingReplay = false, advanceToReplay, videoRef, sourceWidth, sourceHeight, displayWidth, displayHeight,
 }: {
   clip: Clip;
+  playbackClip?: Clip;
+  playingReplay?: boolean;
+  advanceToReplay?: () => boolean;
   videoRef: React.RefObject<HTMLVideoElement>;
   sourceWidth: number;
   sourceHeight: number;
@@ -26,14 +30,17 @@ export function ReelFrameOverlay({
   const setReelFraming = useProjectStore(s => s.setReelFraming);
   const setMode = useProjectStore(s => s.setPreviewMode);
   const replayClip = useProjectStore(s => s.replayClip);
-  const fps = useProjectStore(s => s.project?.sourceVideo.fps ?? 30);
+  const fps = useProjectStore(s => s.project?.sources.find(source => source.id === s.activeSourceId)?.fps ?? s.project?.sourceVideo.fps ?? 30);
   const skipSeconds = useSettings(s => s.skipSeconds);
   const trackingRate = useSettings(s => s.trackingPlaybackRate);
 
   const ref = useRef<HTMLDivElement>(null);
   const recordingRef = useRef(false);
-  const pathRef = useRef<ReelPanPoint[]>([]);
-  const lastSampleTimeRef = useRef<number>(-Infinity);
+  const captureRef = useRef(new ReelFramingCapture());
+  const segmentRef = useRef({ clip: playbackClip ?? clip, replay: playingReplay });
+  segmentRef.current = { clip: playbackClip ?? clip, replay: playingReplay };
+  const switchingRef = useRef(false);
+  const replayInRef = useRef<number | undefined>();
   const mouseXRef = useRef<number | null>(null);
   const rafRef = useRef<number | null>(null);
   const [phase, setPhase] = useState<'waiting-start' | 'recording' | 'done'>('waiting-start');
@@ -57,6 +64,15 @@ export function ReelFrameOverlay({
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!playingReplay || !recordingRef.current) return;
+    const segment = playbackClip ?? clip;
+    replayInRef.current = segment.in;
+    switchingRef.current = false;
+    const x = mouseXRef.current;
+    if (x !== null) captureRef.current.append(true, segment, segment.in, toSourceCx(x));
+  }, [playingReplay, playbackClip?.id]);
 
   // Nudge shortcuts during waiting-start only (self-removes once recording).
   useEffect(() => {
@@ -100,20 +116,19 @@ export function ReelFrameOverlay({
     return Math.max(halfSrc, Math.min(sourceWidth - halfSrc, sx));
   }
 
-  function appendSample(displayX: number) {
+  function appendSample(displayX: number, time?: number) {
     const v = videoRef.current;
     if (!v) return;
-    const t = Math.max(0, v.currentTime - clip.in);
-    if (t - lastSampleTimeRef.current < 0.001) return;
-    lastSampleTimeRef.current = t;
-    pathRef.current.push({ t, cx: toSourceCx(displayX) });
-    setSampleCount(pathRef.current.length);
+    const segment = segmentRef.current;
+    if (captureRef.current.append(segment.replay, segment.clip, time ?? v.currentTime, toSourceCx(displayX))) {
+      setSampleCount(captureRef.current.main.length + captureRef.current.replay.length);
+    }
   }
 
   function rafLoop() {
     if (!recordingRef.current) return;
     const x = mouseXRef.current;
-    if (x !== null) appendSample(x);
+    if (x !== null && !switchingRef.current && !videoRef.current?.seeking) appendSample(x);
     rafRef.current = requestAnimationFrame(rafLoop);
   }
 
@@ -124,8 +139,9 @@ export function ReelFrameOverlay({
     const x = localX(e);
     mouseXRef.current = x;
     if (phase === 'waiting-start') {
-      pathRef.current = [];
-      lastSampleTimeRef.current = -Infinity;
+      captureRef.current = new ReelFramingCapture();
+      switchingRef.current = false;
+      replayInRef.current = undefined;
       appendSample(x);
       recordingRef.current = true;
       setPhase('recording');
@@ -149,15 +165,19 @@ export function ReelFrameOverlay({
     recordingRef.current = false;
     if (rafRef.current !== null) { cancelAnimationFrame(rafRef.current); rafRef.current = null; }
     setPhase('done');
-    const raw = pathRef.current;
-    const saved = raw.length >= 2;
+    const capture = captureRef.current;
+    const saved = capture.main.length >= 2;
     if (saved) {
       // Reuse the marker path smoothing/decimation helpers. They operate on
       // {t,cx,cy}; carry a constant cy through and drop it on the way out.
-      const asPoints: FocusMarkerPathPoint[] = raw.map(p => ({ t: p.t, cx: p.cx, cy: sourceHeight / 2 }));
-      const cleaned = decimatePath(smoothPath(asPoints));
-      const panPath: ReelPanPoint[] = cleaned.map(p => ({ t: p.t, cx: p.cx }));
-      setReelFraming(clip.id, { panPath });
+      const clean = (raw: ReelPanPoint[]) => {
+        const asPoints: FocusMarkerPathPoint[] = raw.map(p => ({ t: p.t, cx: p.cx, cy: sourceHeight / 2 }));
+        return decimatePath(smoothPath(asPoints)).map(p => ({ t: p.t, cx: p.cx }));
+      };
+      setReelFraming(clip.id, {
+        ...clip.reelFraming, panPath: clean(capture.main),
+        ...(capture.replay.length >= 2 ? { replayPanPath: clean(capture.replay), replayIn: replayInRef.current } : {}),
+      });
     }
     setMode({ kind: 'clip', clipId: clip.id });
     if (saved) queueMicrotask(() => replayClip());
@@ -171,15 +191,29 @@ export function ReelFrameOverlay({
     setMode({ kind: 'clip', clipId: clip.id });
   }
 
-  // Auto-stop when playback reaches clip.out while recording.
+  // Continue the same framing pass through the appended replay before saving.
   useEffect(() => {
     if (phase !== 'recording') return;
     const v = videoRef.current;
     if (!v) return;
-    const onTime = () => { if (v.currentTime >= clip.out) stopAndSave(); };
+    const onTime = () => {
+      if (!recordingRef.current || switchingRef.current || v.seeking) return;
+      const segment = segmentRef.current;
+      if (v.currentTime < segment.clip.out) return;
+      const x = mouseXRef.current;
+      if (x !== null) appendSample(x, segment.clip.out);
+      if (!segment.replay && advanceToReplay) {
+        v.pause();
+        switchingRef.current = true;
+        if (advanceToReplay()) return;
+        switchingRef.current = false;
+      }
+      stopAndSave();
+    };
     v.addEventListener('timeupdate', onTime);
-    return () => v.removeEventListener('timeupdate', onTime);
-  }, [phase, clip.out]);
+    v.addEventListener('ended', onTime);
+    return () => { v.removeEventListener('timeupdate', onTime); v.removeEventListener('ended', onTime); };
+  }, [phase, playbackClip?.id, advanceToReplay]);
 
   // Box left edge (display px), centred on the cursor and clamped to bounds.
   const boxLeft = previewX === null
@@ -214,8 +248,8 @@ export function ReelFrameOverlay({
         display: 'flex', justifyContent: 'space-between', gap: 8, pointerEvents: 'none',
       }}>
         <span style={{ background: 'rgba(0,0,0,0.7)', color: 'var(--text)', padding: '4px 10px', borderRadius: 3, fontSize: 12 }}>
-          {phase === 'waiting-start' && `Click to start framing the reel. Pan left/right; plays at ${trackingRate}×.`}
-          {phase === 'recording' && `Framing… slide left/right to keep the action in shot. Click to stop. (${sampleCount})`}
+          {phase === 'waiting-start' && `Click to frame the full clip, including its skill replay. Plays at ${trackingRate}× viewing speed.`}
+          {phase === 'recording' && `Framing ${playingReplay ? 'skill replay' : 'main clip'}… keep the action in shot. Click to stop. (${sampleCount})`}
         </span>
       </div>
       {phase === 'waiting-start' && (

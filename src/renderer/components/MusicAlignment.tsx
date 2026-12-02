@@ -5,10 +5,11 @@ import { useProjectStore } from '../state/projectStore';
 import { previewClock } from '../state/previewClock';
 import { MusicWaveform, useMusicWaveform } from './MusicWaveform';
 import { MomentMarker } from './MomentMarker';
+import { presentationDuration, presentationElapsed } from '../../shared/skillReplay';
 import '../styles/musicAlignment.css';
 
 const seconds = (value: number) => `${value.toFixed(2)}s`;
-const clipDuration = (clip: Clip) => (clip.out - clip.in) / clip.speed;
+const clipDuration = presentationDuration;
 
 export function MusicAlignment() {
   const project = useProjectStore(s => s.project);
@@ -50,7 +51,7 @@ function AlignmentPanel({ track, clip }: { track: BackingTrack; clip?: Clip }) {
     const current = entries[index];
     if (!current) return 0;
     return entries.slice(0, index).reduce((sum, c) => sum + clipDuration(c), 0)
-      + Math.max(0, Math.min(clipDuration(current), (previewClock.currentTime - current.in) / current.speed));
+      + Math.max(0, Math.min(clipDuration(current), presentationElapsed(current, previewClock.currentTime, previewClock.skillReplay)));
   }
   useEffect(() => {
     const timer = window.setInterval(() => { if (active) setVideoTime(currentVideoTime()); }, 50);

@@ -4,6 +4,7 @@ import { useSettings } from '../state/settings';
 import { previewClock } from '../state/previewClock';
 import { sourceColour } from '../lib/sourceColors';
 import { usePlayerProfiles } from '../state/playerProfiles';
+import { bookmarkRange, BOOKMARK_PLAYBACK_BEFORE_SECONDS, BOOKMARK_PLAYBACK_AFTER_SECONDS } from '../state/bookmarkPlayback';
 
 function fmt(s: number): string {
   const m = Math.floor(s / 60);
@@ -21,13 +22,19 @@ function findClosestId(list: { id: string; time: number }[], t: number): string 
   return bestId;
 }
 
-export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void }) {
+export function BookmarkList({ onManagePlayers, active = true }: { onManagePlayers?: () => void; active?: boolean }) {
   const project = useProjectStore(s => s.project);
   const activeSourceId = useProjectStore(s => s.activeSourceId);
   const addBookmark = useProjectStore(s => s.addBookmark);
   const updateBookmark = useProjectStore(s => s.updateBookmark);
   const deleteBookmark = useProjectStore(s => s.deleteBookmark);
   const requestSeek = useProjectStore(s => s.requestSeek);
+  const previewMode = useProjectStore(s => s.previewMode);
+  const playBookmarks = useProjectStore(s => s.playBookmarks);
+  const bookmarkPlaybackStartId = useProjectStore(s => s.bookmarkPlaybackStartId);
+  const setBookmarkPlaybackStart = useProjectStore(s => s.setBookmarkPlaybackStart);
+  const setHighlightedBookmark = useProjectStore(s => s.setHighlightedBookmark);
+  const promoteBookmarkToClip = useProjectStore(s => s.promoteBookmarkToClip);
   const rewindSeconds = useSettings(s => s.bookmarkRewindSeconds);
   const profiles = usePlayerProfiles(s => s.profiles);
   const [playerId, setPlayerId] = useState('');
@@ -56,6 +63,11 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
       .sort((a, b) => a.time - b.time || a.createdAt - b.createdAt);
   }, [project?.bookmarks, project?.sources, activeSourceId, selectedPlayerId]);
   const multiSource = (project?.sources.length ?? 0) > 1;
+  const playingId = previewMode.kind === 'bookmarks' ? previewMode.bookmarkIds[previewMode.index] : null;
+  const canPlayAll = !!project && sorted.some(b => bookmarkRange(project, {
+    kind: 'bookmarks', sourceId: activeSourceId ?? '', bookmarkIds: [b.id], index: 0,
+    rewindSeconds: BOOKMARK_PLAYBACK_BEFORE_SECONDS,
+  }));
 
   // Held in a ref so the rAF loop reads the latest list without restarting on
   // every bookmark change.
@@ -63,13 +75,20 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
   sortedRef.current = sorted;
 
   const [currentId, setCurrentId] = useState<string | null>(null);
+  const startId = sorted.some(b => b.id === bookmarkPlaybackStartId) ? bookmarkPlaybackStartId : currentId;
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+
+  useEffect(() => {
+    setHighlightedBookmark(active ? playingId ?? startId : null);
+    return () => setHighlightedBookmark(null);
+  }, [active, playingId, startId, setHighlightedBookmark]);
 
   // Poll the (non-React) preview clock every animation frame and highlight
   // whichever bookmark is closest to the current playhead time. setState only
   // re-renders when the closest id actually changes, so this is cheap when
   // the playhead is between bookmarks or paused.
   useEffect(() => {
+    if (!active) return;
     let raf = 0;
     const tick = () => {
       const id = findClosestId(sortedRef.current, previewClock.currentTime);
@@ -78,16 +97,16 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [active]);
 
-  // Keep the highlighted bookmark visible as the playhead moves through them.
-  // Only fires when the highlight changes, so manually scrolling between
-  // transitions doesn't get yanked back.
+  // Keep the active playlist item visible without moving a manually browsed
+  // list when the user returns from another tab.
   useEffect(() => {
-    if (!currentId) return;
-    const el = rowRefs.current.get(currentId);
+    // Follow playlist transitions, but preserve manual browsing on tab return.
+    if (!active || !playingId) return;
+    const el = rowRefs.current.get(playingId);
     if (el) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-  }, [currentId]);
+  }, [playingId, active]);
 
   if (!project) return <div className="dim" style={{ padding: 12 }}>Open a video to begin</div>;
 
@@ -95,8 +114,15 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
     addBookmark(previewClock.currentTime, selectedPlayer);
   }
 
-  function onSeek(time: number) {
+  function onSeek(id: string, time: number) {
+    setBookmarkPlaybackStart(id);
     requestSeek(Math.max(0, time - rewindSeconds));
+  }
+
+  function stopPlayback() {
+    const state = useProjectStore.getState();
+    state.viewSource();
+    state.requestPause();
   }
 
   return (
@@ -109,7 +135,10 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
       }}>
         <div className="bookmark-player-controls">
           <select className="bookmark-player-select" aria-label="Bookmark list" value={selectedPlayerId ?? ''}
-            onChange={e => setPlayerId(e.target.value)}>
+            onChange={e => {
+              if (playingId) stopPlayback();
+              setPlayerId(e.target.value);
+            }}>
             <option value="">General bookmarks (B)</option>
             {players.map(p => <option key={p.id} value={p.id}>
               {p.name}{p.removed ? ' (profile removed)' : ` (${p.shortcut.toUpperCase()})`}
@@ -119,6 +148,13 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
         </div>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span className="dim">{selectedPlayer?.name ?? 'General'} ({sorted.length})</span>
+          <button
+            disabled={!playingId && !canPlayAll}
+            onClick={() => playingId ? stopPlayback() : playBookmarks(sorted.map(b => b.id), undefined, startId)}
+            title={playingId ? 'Stop playing bookmarks'
+              : `Play from the current bookmark to the end of this list, from ${BOOKMARK_PLAYBACK_BEFORE_SECONDS}s before to ${BOOKMARK_PLAYBACK_AFTER_SECONDS}s after each bookmark`}>
+            {playingId ? '■ Stop' : '▶ Play all'}
+          </button>
           <button
             onClick={onAdd}
             title={`Add a bookmark at the preview's current time${shortcut ? ` (shortcut: ${shortcut})` : ''}. Clicking a bookmark jumps ${rewindSeconds}s before it.`}>
@@ -134,21 +170,31 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
             {sorted.map(b => {
-              const isCurrent = b.id === currentId;
+              const isCurrent = b.id === (playingId ?? startId);
+              const promoted = !!b.promotedClipId && project.clips.some(c => c.id === b.promotedClipId);
               const stripeColour = sourceColour(project, b.sourceId);
               return (
                 <div key={b.id}
+                  aria-current={isCurrent ? 'true' : undefined}
+                  tabIndex={0}
+                  onClick={() => onSeek(b.id, b.time)}
+                  onKeyDown={e => {
+                    if (e.target !== e.currentTarget || (e.key !== 'Enter' && e.key !== ' ')) return;
+                    e.preventDefault();
+                    onSeek(b.id, b.time);
+                  }}
                   ref={el => {
                     if (el) rowRefs.current.set(b.id, el);
                     else rowRefs.current.delete(b.id);
                   }}
                   style={{
                     position: 'relative',
+                    cursor: 'pointer',
                     padding: '6px 8px 6px 12px',
                     borderRadius: 5,
                     background: isCurrent ? 'var(--accent-2)' : 'var(--panel-2)',
                     border: isCurrent ? '1px solid var(--accent)' : '1px solid var(--border)',
-                    display: 'flex', alignItems: 'center', gap: 6,
+                    display: 'flex', alignItems: 'center', gap: 4,
                     transition: 'background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease',
                     boxShadow: isCurrent ? '0 0 0 1px rgba(109,209,13,0.25)' : 'none',
                     overflow: 'hidden',
@@ -160,8 +206,9 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
                     }} />
                   )}
                   <button
-                    onClick={() => onSeek(b.time)}
-                    title={`Jump to ${fmt(Math.max(0, b.time - rewindSeconds))} (${rewindSeconds}s before bookmark)`}
+                    onClick={e => { e.stopPropagation(); playBookmarks([b.id]); }}
+                    aria-label="Play bookmark"
+                    title={`Play this bookmark (${BOOKMARK_PLAYBACK_BEFORE_SECONDS}s before to ${BOOKMARK_PLAYBACK_AFTER_SECONDS}s after)`}
                     style={{ flex: '0 0 auto' }}>
                     ▶
                   </button>
@@ -178,7 +225,26 @@ export function BookmarkList({ onManagePlayers }: { onManagePlayers?: () => void
                     />
                     <div className="dim" style={{ fontSize: 11 }}>{fmt(b.time)}</div>
                   </div>
-                  <button onClick={() => deleteBookmark(b.id)} title="Delete bookmark">×</button>
+                  <button
+                    disabled={promoted}
+                    onClick={e => { e.stopPropagation(); promoteBookmarkToClip(b.id); }}
+                    aria-label={promoted ? 'Bookmark promoted to clip' : 'Promote bookmark to clip'}
+                    title={promoted ? 'Already promoted to a clip' : 'Promote to clip (C): 5s before to 10s after this bookmark'}
+                    style={{
+                      flex: '0 0 auto', width: 26, height: 26, padding: 0, fontSize: 16,
+                      display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                    }}>
+                    <span aria-hidden="true">{promoted ? '✓' : '↑'}</span>
+                  </button>
+                  <button
+                    onClick={e => { e.stopPropagation(); updateBookmark(b.id, { starred: !b.starred }); }}
+                    aria-label={b.starred ? 'Unstar bookmark' : 'Star bookmark'}
+                    aria-pressed={!!b.starred}
+                    title={b.starred ? 'Unstar bookmark (1 while playing)' : 'Star bookmark (1 while playing)'}
+                    style={{ color: b.starred ? '#f2c14e' : 'var(--muted)', flex: '0 0 auto' }}>
+                    {b.starred ? '★' : '☆'}
+                  </button>
+                  <button onClick={e => { e.stopPropagation(); deleteBookmark(b.id); }} title="Delete bookmark">×</button>
                 </div>
               );
             })}

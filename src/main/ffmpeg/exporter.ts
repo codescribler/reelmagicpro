@@ -12,6 +12,7 @@ import type {
   BackingTrack,
 } from '../../shared/types';
 import { resolveSource } from '../../shared/resolveSource';
+import { makeSkillReplay, presentationDuration } from '../../shared/skillReplay';
 import { computeReelFraming } from '../../shared/instagramFraming';
 import { INSTAGRAM_REEL_WIDTH, INSTAGRAM_REEL_HEIGHT } from '../../shared/instagramFormat';
 import fs from 'fs/promises';
@@ -41,7 +42,7 @@ function buildArgsForClip(
 // the formula in command.ts so the concat-stage fade lands at the same beat
 // as each part's own pipeline.
 function clipOutputDurationSec(clip: Clip): number {
-  return (clip.out - clip.in) / clip.speed;
+  return presentationDuration(clip);
 }
 
 // Synthetic "source" for the concat step so the IG output canvas is sized
@@ -89,8 +90,7 @@ async function resolveOutroForFormat(opts: {
 export type ProgressCb = (p: ExportProgress) => void;
 
 function clipDurationMs(clip: Clip): number {
-  const range = clip.out - clip.in;
-  return Math.max(1, Math.round((range / clip.speed) * 1000));
+  return Math.max(1, Math.round(presentationDuration(clip) * 1000));
 }
 
 // If the -filter_complex argument is too long for the OS argv limit (Windows
@@ -179,9 +179,21 @@ export async function exportClip(opts: {
   instagramOutroPath?: string;
   onProgress?: ProgressCb;
   signal?: AbortSignal;
+  forceSilentAudio?: boolean;
 }): Promise<ExportResult> {
   const { runId, clip, source, outputPath, outro, instagramOutroPath, onProgress, signal } = opts;
   const format: ExportFormat = opts.format ?? 'standard';
+  const replay = makeSkillReplay(clip, source);
+  if (replay) {
+    const main = { ...clip, skillMoment: undefined };
+    return exportSequence({ runId: `${runId}-skill`, clips: [main, replay],
+      sequence: [{ clipId: main.id }, { clipId: replay.id }],
+      sources: [{ ...source, id: clip.sourceId ?? 'skill-source' }],
+      outputPath, outro, format, instagramOutroPath, signal,
+      forceSilentAudio: opts.forceSilentAudio, sequenceBackingTrack: clip.backingTrack,
+      onProgress: p => onProgress?.({ ...p, runId }),
+    });
+  }
 
   const resolved = await resolveOutroForFormat({
     format, outro, instagramOutroPath,
@@ -308,6 +320,13 @@ async function renderClipPart(opts: {
   signal?: AbortSignal;
 }): Promise<{ ok: true } | { ok: false; error: string }> {
   const { runId, clip, source, outputPath, tempDir, scriptName, itemIndex, totalItems, format, forceSilentAudio, onProgress, signal } = opts;
+  if (makeSkillReplay(clip, source)) {
+    const result = await exportClip({ runId: `${runId}-part-${itemIndex}`, clip, source, outputPath,
+      format, forceSilentAudio, signal,
+      onProgress: p => onProgress?.({ ...p, runId, currentItem: itemIndex, totalItems, phase: 'rendering-part' }),
+    });
+    return result.ok ? { ok: true } : { ok: false, error: result.error ?? 'Skill replay export failed' };
+  }
   const rawArgs = buildArgsForClip(clip, source, outputPath, format, { forceSilentAudio });
   const { args, cleanup } = await spillLongFilter(rawArgs, tempDir, scriptName);
   try {
@@ -400,6 +419,7 @@ export async function exportSequence(opts: {
   instagramOutroPath?: string;
   sequenceBackingTrack?: BackingTrack;
   sequenceBrightness?: number;
+  forceSilentAudio?: boolean;
   onProgress?: ProgressCb;
   signal?: AbortSignal;
 }): Promise<ExportResult> {
@@ -421,7 +441,7 @@ export async function exportSequence(opts: {
   // then mixes over the entire concatenated output, with a fade at the very
   // end.
   const stripPerClipAudio = !!sequenceBackingTrack;
-  const forceSilent = !!sequenceBackingTrack && sequenceBackingTrack.muteSource;
+  const forceSilent = !!opts.forceSilentAudio || (!!sequenceBackingTrack && sequenceBackingTrack.muteSource);
 
   if (sequence.length === 0) {
     return { ok: false, error: 'Sequence is empty' };

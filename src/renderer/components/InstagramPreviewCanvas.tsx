@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import type { Clip, SourceMeta, FocusMarker } from '../../shared/types';
 import { computeReelFraming, ReelFramingSample } from '../../shared/instagramFraming';
 import { markerCentreAt } from '../state/markerPosition';
 import { markerForDisplay } from '../../shared/pitchMarker';
 import { clipCropAt } from '../../shared/dynamicZoom';
+import { useClipPresentation } from './useClipPresentation';
 
 const DISPLAY_W = 270;
 const DISPLAY_H = 480;
@@ -19,19 +20,19 @@ export function InstagramPreviewCanvas(props: {
   const { clip, source } = props;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [ready, setReady] = useState(false);
-  const [time, setTime] = useState(0);
+  const presentation = useClipPresentation(clip, source, videoRef);
+  const { activeClip, ready, time, duration } = presentation;
 
   // Latest clip in a ref so the rAF loop reads current zoom/markers/brightness
   // without restarting on every edit.
-  const clipRef = useRef(clip);
-  clipRef.current = clip;
+  const clipRef = useRef(activeClip);
+  clipRef.current = activeClip;
 
   // Memoise the smoothed framing for the clip — pure, cheap to recompute.
   const framingRef = useRef<{ samples: ReelFramingSample[] } | null>(null);
   useEffect(() => {
-    framingRef.current = computeReelFraming(clip, source);
-  }, [clip, source]);
+    framingRef.current = computeReelFraming(activeClip, source);
+  }, [activeClip, source]);
 
   // Drive the canvas off rAF so it stays in sync with playback while playing.
   useEffect(() => {
@@ -41,7 +42,7 @@ export function InstagramPreviewCanvas(props: {
       const c = canvasRef.current;
       const f = framingRef.current;
       const cl = clipRef.current;
-      if (v && c && f && v.readyState >= 2) {
+      if (v && c && f && v.readyState >= 2 && !v.seeking) {
         const ctx = c.getContext('2d');
         const s = sampleFraming(f.samples, v.currentTime - cl.in);
         if (ctx && s) drawReelFrame(ctx, c, v, cl, source, s);
@@ -52,22 +53,6 @@ export function InstagramPreviewCanvas(props: {
     return () => cancelAnimationFrame(raf);
   }, [source]);
 
-  function onPlay() {
-    const v = videoRef.current;
-    if (!v) return;
-    v.muted = true;
-    v.playbackRate = clip.speed; // slow-mo matches the exported timing
-    v.play();
-  }
-  function onPause() { videoRef.current?.pause(); }
-  function onScrub(e: React.ChangeEvent<HTMLInputElement>) {
-    const v = videoRef.current;
-    if (!v) return;
-    const t = parseFloat(e.target.value);
-    v.currentTime = clip.in + t;
-    setTime(t);
-  }
-
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
       <video
@@ -75,14 +60,6 @@ export function InstagramPreviewCanvas(props: {
         src={`file://${source.path}`}
         muted
         style={{ display: 'none' }}
-        onLoadedData={() => {
-          if (videoRef.current) {
-            videoRef.current.currentTime = clip.in;
-            videoRef.current.muted = true;
-          }
-          setReady(true);
-        }}
-        onTimeUpdate={() => setTime((videoRef.current?.currentTime ?? clip.in) - clip.in)}
       />
       <canvas
         ref={canvasRef}
@@ -91,18 +68,19 @@ export function InstagramPreviewCanvas(props: {
         style={{ background: 'black', borderRadius: 6, alignSelf: 'center' }}
       />
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-        <button onClick={onPlay} disabled={!ready}>Play</button>
-        <button onClick={onPause} disabled={!ready}>Pause</button>
+        <button onClick={presentation.play} disabled={!ready}>Play</button>
+        <button onClick={presentation.pause} disabled={!ready}>Pause</button>
         <input
           type="range"
-          min={0} max={Math.max(0.001, clip.out - clip.in)} step={0.05}
+          min={0} max={Math.max(0.001, duration)} step={0.05}
           value={time}
-          onChange={onScrub}
+          onChange={e => presentation.seek(parseFloat(e.target.value))}
+          aria-label="Scrub the full reel including skill replay"
           style={{ flex: 1 }}
         />
       </div>
       <div className="dim" style={{ fontSize: 11, textAlign: 'center' }}>
-        Live preview — matches the exported reel.
+        {presentation.playingReplay ? 'Skill replay' : 'Live preview'} · {time.toFixed(1)} / {duration.toFixed(1)}s
       </div>
     </div>
   );

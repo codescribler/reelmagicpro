@@ -14,6 +14,11 @@ import { cameraCrop, clipCropAt } from '../../shared/dynamicZoom';
 import type { CameraView } from '../../shared/types';
 import { TransportBar } from './TransportBar';
 import { resolveSource, resolveSourceForClip } from '../../shared/resolveSource';
+import { useBookmarkPlayback } from './useBookmarkPlayback';
+import { useSkillReplay } from './useSkillReplay';
+import { presentationDuration, presentationElapsed, presentationSourceAt, skillPointFromPreview } from '../../shared/skillReplay';
+import { clipPlaybackRate } from '../../shared/playbackTiming';
+import { PlaybackIntent } from '../state/playbackIntent';
 
 export function Preview() {
   const project = useProjectStore(s => s.project);
@@ -22,6 +27,9 @@ export function Preview() {
   const setPreviewMode = useProjectStore(s => s.setPreviewMode);
   const activeSourceId = useProjectStore(s => s.activeSourceId);
   const setActiveSourceId = useProjectStore(s => s.setActiveSourceId);
+  const skillMarkingClipId = useProjectStore(s => s.skillMarkingClipId);
+  const skillRequest = useProjectStore(s => s.skillReplayRequest);
+  const replayToken = useProjectStore(s => s.replayToken);
   const videoRef = useRef<HTMLVideoElement>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -31,10 +39,13 @@ export function Preview() {
   // filter every tick.
   const [tickTime, setTickTime] = useState(0);
   const [liveCamera, setLiveCamera] = useState<CameraView>();
+  const [presentationSeek, setPresentationSeek] = useState<{ key: string; time: number; replay: boolean; playing: boolean }>();
+  const consumedPresentationSeek = useRef<typeof presentationSeek>();
+  const playbackIntent = useRef(new PlaybackIntent());
 
   const seqIndex = previewMode.kind === 'sequence' ? previewMode.index : -1;
 
-  const activeClip = (() => {
+  const originalClip = (() => {
     if (!project) return null;
     if (previewMode.kind === 'clip'
       || previewMode.kind === 'set-zoom'
@@ -60,6 +71,26 @@ export function Preview() {
     ?? project?.sourceVideo
     ?? null;
 
+  const skillMarking = !!originalClip && skillMarkingClipId === originalClip.id
+    && (previewMode.kind === 'clip' || previewMode.kind === 'sequence');
+  const skillKey = `${previewMode.kind}:${originalClip?.id}:${seqIndex}:${replayToken}:${skillRequest?.token ?? 0}`;
+  const { activeClip, playingReplay, replay: skillReplay, startReplay, selectReplay } = useSkillReplay(
+    originalClip, previewSource, skillKey,
+    !skillMarking && (previewMode.kind === 'clip' || previewMode.kind === 'sequence' || previewMode.kind === 'frame-reel'),
+  );
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const onPlay = () => playbackIntent.current.onPlay(v.paused);
+    const onPause = () => playbackIntent.current.onPause(v.ended);
+    playbackIntent.current.stop();
+    onPlay();
+    v.addEventListener('play', onPlay);
+    v.addEventListener('pause', onPause);
+    return () => { v.removeEventListener('play', onPlay); v.removeEventListener('pause', onPause); };
+  }, [previewSource?.path]);
+
   useLayoutEffect(() => {
     if (!containerRef.current || !previewSource) return;
     const c = containerRef.current;
@@ -83,8 +114,8 @@ export function Preview() {
   const isPlaybackMode = previewMode.kind === 'clip' || isSequenceMode;
   const activeBackingTrack = isSequenceMode
     ? seqBackingTrack
-    : (previewMode.kind === 'clip' ? activeClip?.backingTrack ?? null : null);
-  const audioActive = !!activeBackingTrack && isPlaybackMode;
+    : (previewMode.kind === 'clip' ? originalClip?.backingTrack ?? null : null);
+  const audioActive = !!activeBackingTrack && isPlaybackMode && !skillMarking;
 
   // Brightness preview. Clip-mode shows the clip's own brightness; sequence
   // mode stacks the per-clip and sequence brightness so the picture matches
@@ -109,17 +140,28 @@ export function Preview() {
     // with clip playback or backing-track changes when entering tracking.
     const apply = () => {
       const tracking = previewMode.kind === 'track-marker' || previewMode.kind === 'frame-reel' || previewMode.kind === 'record-zoom';
-      v.playbackRate = tracking ? trackingRate : (activeClip?.speed ?? 1);
-      v.muted = tracking || (!!activeClip && (activeClip.speed !== 1 || !!activeBackingTrack?.muteSource));
+      const clipRate = activeClip ? clipPlaybackRate(activeClip, v.currentTime - activeClip.in) : 1;
+      const rate = skillMarking ? Math.min(0.25, activeClip?.speed ?? 1)
+        : previewMode.kind === 'frame-reel' ? Math.max(0.1, trackingRate * clipRate)
+        : tracking ? trackingRate : clipRate;
+      if (Math.abs(v.playbackRate - rate) > 0.001) v.playbackRate = rate;
+      v.muted = skillMarking || tracking || (!!activeClip && (activeClip.speed !== 1 || !!activeBackingTrack?.muteSource));
     };
     apply();
     v.addEventListener('loadedmetadata', apply);
     v.addEventListener('play', apply);
+    let frame = 0;
+    if (activeClip?.timeMap?.length) {
+      const tick = () => { apply(); frame = requestAnimationFrame(tick); };
+      frame = requestAnimationFrame(tick);
+    }
     return () => {
+      cancelAnimationFrame(frame);
       v.removeEventListener('loadedmetadata', apply);
       v.removeEventListener('play', apply);
     };
-  }, [previewMode.kind, trackingRate, activeClip?.speed, activeClip?.id, activeSourceId, seqIndex, activeBackingTrack?.muteSource]);
+  }, [previewMode.kind, trackingRate, activeClip?.speed, activeClip?.id, activeClip?.timeMap,
+    activeSourceId, seqIndex, activeBackingTrack?.muteSource, skillMarking]);
 
   // Seek to clip in-point when entering a new clip OR new sequence index
   // (even if it's the same clip id as the previous sequence entry).
@@ -144,7 +186,8 @@ export function Preview() {
     const apply = () => {
       if (cancelled || !v || !activeClip) return;
       v.currentTime = activeClip.in;
-      if (previewMode.kind === 'sequence') {
+      const explicitSeek = presentationSeek?.key === skillKey && presentationSeek !== consumedPresentationSeek.current;
+      if (!explicitSeek && (previewMode.kind === 'sequence' || playingReplay)) {
         v.play().catch(() => {});
       }
     };
@@ -159,9 +202,28 @@ export function Preview() {
     };
   }, [activeClip?.id, activeClip?.in, activeClip?.sourceId, previewMode.kind, seqIndex, activeSourceId, setActiveSourceId]);
 
+  // A scrub position belongs to the full presentation, even where its source
+  // frames repeat. Apply after the segment-change seek above and retain pause.
+  useEffect(() => {
+    const v = videoRef.current;
+    const target = presentationSeek;
+    if (!v || !activeClip || !target || target === consumedPresentationSeek.current
+      || target.key !== skillKey || target.replay !== playingReplay) return;
+    const source = project && resolveSourceForClip(project, activeClip);
+    if (source && source.id !== activeSourceId) return;
+    const apply = () => {
+      consumedPresentationSeek.current = target;
+      v.currentTime = Math.max(activeClip.in, Math.min(activeClip.out, target.time));
+      if (target.playing) v.play().catch(() => {});
+      else { playbackIntent.current.stop(); v.pause(); }
+    };
+    if (v.readyState >= 1) apply();
+    else v.addEventListener('loadedmetadata', apply, { once: true });
+    return () => v.removeEventListener('loadedmetadata', apply);
+  }, [presentationSeek, skillKey, activeClip?.id, activeClip?.in, playingReplay, activeSourceId]);
+
   // Replay: rewind to clip.in and play. Triggered by the Replay button in the
   // clip editor incrementing replayToken.
-  const replayToken = useProjectStore(s => s.replayToken);
   const consumedReplay = useRef(0);
   useEffect(() => {
     if (replayToken === 0 || replayToken === consumedReplay.current) return;
@@ -196,6 +258,10 @@ export function Preview() {
     return () => v.removeEventListener('loadedmetadata', seek);
   }, [seekRequest?.token]);
 
+  // Register bookmark playback after pending source seeks so metadata loading
+  // cannot overwrite the first bookmark's in-point with an older seek.
+  const activeBookmark = useBookmarkPlayback(videoRef);
+
   // Relative skip nudges. Single mechanism shared with the clip editor's
   // skip buttons via the store so both call-sites do the same thing. When an
   // active clip is in scope, clamp to its [in, out] so a frame-step or second-
@@ -207,8 +273,8 @@ export function Preview() {
     const v = videoRef.current;
     if (!v || !previewSource) return;
     const target = snapToFrame(v.currentTime + skipRequest.delta, previewSource.fps);
-    const lo = activeClip ? activeClip.in : 0;
-    const hi = activeClip ? activeClip.out : previewSource.duration;
+    const lo = activeClip ? activeClip.in : activeBookmark?.start ?? 0;
+    const hi = activeClip ? activeClip.out : activeBookmark?.end ?? previewSource.duration;
     v.currentTime = clampPlayhead(target, lo, hi);
   }, [skipRequest?.token]);
 
@@ -217,48 +283,50 @@ export function Preview() {
   const pauseRequest = useProjectStore(s => s.pauseRequest);
   useEffect(() => {
     if (!pauseRequest) return;
+    playbackIntent.current.stop();
     videoRef.current?.pause();
   }, [pauseRequest?.token]);
 
-  // On reaching clip.out, either pause (clip mode) or advance / end (sequence).
-  // On press of play while paused at the clip's end, rewind to clip.in so the
-  // clip plays again instead of being stuck.
+  // Only playback can advance a segment; a paused scrub retains its final frame.
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || !activeClip || !project) return;
+    if (!v || !activeClip || !project || previewMode.kind === 'frame-reel') return;
     function onTime() {
       if (!v || !activeClip || !project) return;
+      if (!playbackIntent.current.canAdvance(v)) return;
       if (v.currentTime >= activeClip.out) {
+        if (!playingReplay && skillReplay && !skillMarking && !v.seeking && (!v.paused || v.ended)
+          && (previewMode.kind === 'clip' || previewMode.kind === 'sequence')) {
+          playbackIntent.current.stop();
+          v.pause();
+          startReplay();
+          return;
+        }
         if (previewMode.kind === 'sequence') {
           const next = previewMode.index + 1;
           if (next < project.sequence.length) {
             setPreviewMode({ kind: 'sequence', index: next });
           } else {
+            playbackIntent.current.stop();
             v.pause();
             // Retain the last sequence occurrence and its edit context while
             // paused; changing modes here would seek back to the clip's start.
           }
         } else {
+          playbackIntent.current.stop();
           v.pause();
-          v.currentTime = activeClip.out;
+          if (v.currentTime > activeClip.out + 0.001) v.currentTime = activeClip.out;
         }
       }
     }
-    function onPlay() {
-      if (!v || !activeClip) return;
-      // If the user hits play while at (or past) the clip's out-point, rewind
-      // to in so playback restarts the clip rather than instantly pausing.
-      if (v.currentTime >= activeClip.out - 0.05) {
-        v.currentTime = activeClip.in;
-      }
-    }
     v.addEventListener('timeupdate', onTime);
-    v.addEventListener('play', onPlay);
+    v.addEventListener('ended', onTime);
     return () => {
       v.removeEventListener('timeupdate', onTime);
-      v.removeEventListener('play', onPlay);
+      v.removeEventListener('ended', onTime);
     };
-  }, [activeClip?.id, activeClip?.in, activeClip?.out, previewMode.kind, seqIndex, project, setPreviewMode]);
+  }, [activeClip?.id, activeClip?.in, activeClip?.out, previewMode.kind, seqIndex, project, setPreviewMode,
+    playingReplay, skillReplay, skillMarking, startReplay]);
 
   // Keep the <video> element from holding keyboard focus. Clicking native
   // controls (play, pause, scrub) focuses something inside the video's shadow
@@ -331,9 +399,14 @@ export function Preview() {
   const projectRef = useRef(project);
   const previewModeRef = useRef(previewMode);
   const activeClipRef = useRef(activeClip);
+  const originalClipRef = useRef(originalClip);
+  const playingReplayRef = useRef(playingReplay);
   projectRef.current = project;
   previewModeRef.current = previewMode;
   activeClipRef.current = activeClip;
+  originalClipRef.current = originalClip;
+  playingReplayRef.current = playingReplay;
+  previewClock.skillReplay = playingReplay;
   const backingTrackRef = useRef(activeBackingTrack);
   backingTrackRef.current = activeBackingTrack;
 
@@ -359,10 +432,10 @@ export function Preview() {
           const entry = proj.sequence[i];
           if (!entry) continue;
           const c = proj.clips.find(cl => cl.id === entry.clipId);
-          if (c) elapsed += (c.out - c.in) / c.speed;
+          if (c) elapsed += presentationDuration(c);
         }
       }
-      elapsed += Math.max(0, (v.currentTime - ac.in) / ac.speed);
+      elapsed += Math.max(0, presentationElapsed(originalClipRef.current ?? ac, v.currentTime, playingReplayRef.current));
       return elapsed;
     }
     let previousOffset: number | undefined;
@@ -378,9 +451,9 @@ export function Preview() {
       const duration = previewModeRef.current.kind === 'sequence' && proj
         ? proj.sequence.reduce((sum, entry) => {
           const c = proj.clips.find(cl => cl.id === entry.clipId);
-          return sum + (c ? (c.out - c.in) / c.speed : 0);
+          return sum + (c ? presentationDuration(c) : 0);
         }, 0)
-        : ac ? (ac.out - ac.in) / ac.speed : 0;
+        : originalClipRef.current ? presentationDuration(originalClipRef.current) : 0;
       a.volume = musicGain({ ...track, durationSec: a.duration }, elapsed, duration);
       if (target < 0 || target >= a.duration || elapsed >= duration) {
         a.pause();
@@ -474,8 +547,34 @@ export function Preview() {
   function togglePlay() {
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) v.play().catch(() => {});
-    else v.pause();
+    if (v.paused && previewMode.kind === 'clip' && originalClip && skillReplay && !skillMarking) {
+      useProjectStore.getState().playFullClip(originalClip.id);
+    } else if (v.paused) {
+      if (activeClip && v.currentTime >= activeClip.out - 0.05) {
+        if (playingReplay) { seekPresentation(0, true); return; }
+        v.currentTime = activeClip.in;
+      }
+      v.play().catch(() => {});
+    } else { playbackIntent.current.stop(); v.pause(); }
+  }
+
+  function captureSkill(e: React.MouseEvent<HTMLDivElement>) {
+    if (!skillMarking || !originalClip || !previewSource || !videoRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const time = videoRef.current.currentTime;
+    const point = skillPointFromPreview(originalClip, previewSource, time,
+      (e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height);
+    useProjectStore.getState().markSkillMoment(originalClip.id, time, point.cx, point.cy);
+  }
+
+  function seekPresentation(elapsed: number, play?: boolean) {
+    if (!originalClip || !videoRef.current) return;
+    const target = presentationSourceAt(originalClip, elapsed);
+    const playing = play ?? !videoRef.current.paused;
+    selectReplay(target.replay);
+    setPresentationSeek({ key: skillKey, ...target, playing });
   }
 
   return (
@@ -572,11 +671,17 @@ export function Preview() {
             keep the picture as a drawing surface. */}
         {!isOverlayMode && (
           <div
-            onClick={togglePlay}
-            title="Click to play/pause"
+            onClick={skillMarking ? captureSkill : togglePlay}
+            style={{ cursor: skillMarking ? 'crosshair' : undefined }}
+            title={skillMarking ? 'Left-click the skill at the moment it happens' : 'Click to play/pause'}
             className="play-overlay"
           />
         )}
+        {(skillMarking || playingReplay) && <div style={{ position: 'absolute', top: 10, left: 10,
+          zIndex: 10, padding: '6px 10px', borderRadius: 4, background: 'rgba(0,0,0,0.8)',
+          color: '#f2c14e', fontSize: 12, pointerEvents: 'none' }} role="status">
+          {skillMarking ? '✦ ¼× · Left-click the skill · Esc cancels' : '↻ SKILL REPLAY'}
+        </div>}
         {isZoomed && !isOverlayMode && (
           <div className="zoom-indicator">
             {zoomFactor.toFixed(1)}× zoom
@@ -602,9 +707,16 @@ export function Preview() {
             displayHeight={dh}
           />
         )}
-        {isFrameReel && previewMode.kind === 'frame-reel' && activeClip && (
+        {isFrameReel && previewMode.kind === 'frame-reel' && activeClip && originalClip && (
           <ReelFrameOverlay
-            clip={activeClip}
+            clip={originalClip}
+            playbackClip={activeClip}
+            playingReplay={playingReplay}
+            advanceToReplay={() => {
+              if (!skillReplay || playingReplay) return false;
+              startReplay();
+              return true;
+            }}
             videoRef={videoRef}
             sourceWidth={sw}
             sourceHeight={sh}
@@ -616,7 +728,9 @@ export function Preview() {
           <DynamicZoomOverlay key={`${activeClip.id}:${previewSource.path}:${activeClip.in}:${activeClip.out}`}
             clip={activeClip} source={previewSource} videoRef={videoRef} onView={setLiveCamera} />
         )}
-        {!isOverlayMode && <TransportBar videoRef={videoRef} />}
+        {!isOverlayMode && <TransportBar videoRef={videoRef} playbackClip={activeClip} onTogglePlay={togglePlay}
+          presentationClip={isPlaybackMode && !skillMarking ? originalClip : null}
+          playingReplay={playingReplay} onSeekPresentation={seekPresentation} />}
       </div>
     </div>
   );

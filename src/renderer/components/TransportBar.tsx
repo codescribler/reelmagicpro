@@ -2,6 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useProjectStore } from '../state/projectStore';
 import { useSettings } from '../state/settings';
 import { previewClock } from '../state/previewClock';
+import { bookmarkRange } from '../state/bookmarkPlayback';
+import type { Clip } from '../../shared/types';
+import { presentationDuration, presentationElapsed } from '../../shared/skillReplay';
 
 function fmtTime(s: number): string {
   if (!isFinite(s) || s < 0) s = 0;
@@ -15,7 +18,10 @@ function fmtTime(s: number): string {
 // range to whatever's playing — full source in source mode, clip range in
 // clip / sequence mode — so the dot reflects the user's mental model rather
 // than the underlying source seconds.
-export function TransportBar({ videoRef }: { videoRef: React.RefObject<HTMLVideoElement> }) {
+export function TransportBar({ videoRef, playbackClip, onTogglePlay, presentationClip, playingReplay = false, onSeekPresentation }: {
+  videoRef: React.RefObject<HTMLVideoElement>; playbackClip?: Clip | null; onTogglePlay?: () => void;
+  presentationClip?: Clip | null; playingReplay?: boolean; onSeekPresentation?: (elapsed: number) => void;
+}) {
   const project = useProjectStore(s => s.project);
   const previewMode = useProjectStore(s => s.previewMode);
   const activeSourceId = useProjectStore(s => s.activeSourceId);
@@ -74,7 +80,7 @@ export function TransportBar({ videoRef }: { videoRef: React.RefObject<HTMLVideo
 
   if (!project) return null;
 
-  const activeClip = (() => {
+  const activeClip = playbackClip ?? (() => {
     if (previewMode.kind === 'clip'
       || previewMode.kind === 'set-zoom'
       || previewMode.kind === 'track-marker') {
@@ -95,13 +101,17 @@ export function TransportBar({ videoRef }: { videoRef: React.RefObject<HTMLVideo
     ?? project.sources[0]
     ?? project.sourceVideo
   ).duration;
-  const rangeStart = activeClip ? activeClip.in : 0;
-  const rangeEnd = activeClip ? activeClip.out : activeSourceDuration;
-  const rangeDuration = Math.max(0.0001, rangeEnd - rangeStart);
-  const localTime = Math.max(0, Math.min(rangeDuration, tickTime - rangeStart));
+  const activeBookmark = bookmarkRange(project, previewMode);
+  const rangeStart = activeClip ? activeClip.in : activeBookmark?.start ?? 0;
+  const rangeEnd = activeClip ? activeClip.out : activeBookmark?.end ?? activeSourceDuration;
+  const fullPresentation = presentationClip && onSeekPresentation;
+  const rangeDuration = Math.max(0.0001, fullPresentation ? presentationDuration(presentationClip) : rangeEnd - rangeStart);
+  const localTime = Math.max(0, Math.min(rangeDuration, fullPresentation
+    ? presentationElapsed(presentationClip, tickTime, playingReplay) : tickTime - rangeStart));
   const pct = (localTime / rangeDuration) * 100;
 
   function togglePlay() {
+    if (onTogglePlay) { onTogglePlay(); return; }
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) v.play().catch(() => {});
@@ -112,7 +122,8 @@ export function TransportBar({ videoRef }: { videoRef: React.RefObject<HTMLVideo
     const v = videoRef.current;
     if (!v) return;
     const localT = Math.max(0, Math.min(rangeDuration, frac * rangeDuration));
-    v.currentTime = rangeStart + localT;
+    if (fullPresentation) onSeekPresentation(localT);
+    else v.currentTime = rangeStart + localT;
   }
 
   function onScrubDown(e: React.MouseEvent) {
@@ -166,7 +177,8 @@ export function TransportBar({ videoRef }: { videoRef: React.RefObject<HTMLVideo
       <button
         className="transport-btn play-btn"
         onClick={togglePlay}
-        title={isPlaying ? 'Pause' : 'Play'}>
+        title={isPlaying ? 'Pause' : previewMode.kind === 'clip' && project.clips.find(c => c.id === previewMode.clipId)?.skillMoment?.enabled
+          ? 'Play full clip + skill replay' : 'Play'}>
         {isPlaying ? '⏸' : '▶'}
       </button>
       <button
@@ -185,7 +197,7 @@ export function TransportBar({ videoRef }: { videoRef: React.RefObject<HTMLVideo
         ref={scrubRef}
         className="scrub-wrap"
         onMouseDown={onScrubDown}
-        title={activeClip ? 'Scrub within this clip' : 'Scrub the source video'}>
+        title={activeClip || activeBookmark ? 'Scrub within this clip' : 'Scrub the source video'}>
         <div className="scrub-track">
           <div className="scrub-progress" style={{ width: `${pct}%` }} />
           <div className="scrub-thumb" style={{ left: `${pct}%` }} />

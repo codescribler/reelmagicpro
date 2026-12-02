@@ -82,6 +82,8 @@ export interface ReelPanPoint {
 // old focus-marker-derived framing.
 export interface ReelFraming {
   panPath: ReelPanPoint[]; // sorted by t ascending
+  replayPanPath?: ReelPanPoint[]; // replay-relative source seconds
+  replayIn?: number; // source time of the recorded replay's first frame
 }
 
 // Optional music track that plays over the exported clip. Volume is 0–1
@@ -90,7 +92,7 @@ export interface ReelFraming {
 // source is silenced regardless. The export always fades the final audio
 // down to zero in its last fraction of a second.
 export interface BackingTrack {
-  sequenceAnchor?: { index: number; sourceTime: number };
+  sequenceAnchor?: { index: number; sourceTime: number; replay?: boolean };
   path: string;
   volume: number;
   muteSource: boolean;
@@ -102,11 +104,21 @@ export interface BackingTrack {
   durationSec?: number;
 }
 
+export interface SkillMoment {
+  enabled: boolean;
+  time: number;
+  cx: number;
+  cy: number;
+}
+
 export interface Clip {
+  // Derived replay clock: source-relative seconds mapped to output seconds.
+  timeMap?: { t: number; output: number }[];
+  skillMoment?: SkillMoment;
   timingSource?: {
     zoom?: { in: number; path: CameraPoint[] };
     reel?: { in: number; framing: ReelFraming };
-    music?: { in: number; speed: number; track: BackingTrack };
+    music?: { in: number; out?: number; speed: number; skillMoment?: SkillMoment; track: BackingTrack };
   };
   id: string;
   name: string;
@@ -152,6 +164,8 @@ export interface PlayerProfile {
 
 export interface Bookmark {
   id: string;
+  starred?: boolean;
+  promotedClipId?: string;
   time: number;       // source-time seconds
   label?: string;     // optional user-given name
   createdAt: number;  // ms epoch — used for stable ordering of same-time bookmarks

@@ -1,6 +1,8 @@
 import path from 'path';
 import { musicFilter } from './musicFilter';
 import { dynamicZoomFilter } from './dynamicZoomFilter';
+import { playbackSetpts } from './playbackTimeFilter';
+import { clipPlaybackDuration } from '../../shared/playbackTiming';
 import { markerForDisplay } from '../../shared/pitchMarker';
 import type { Clip, SourceMeta, FocusMarker, BackingTrack } from '../../shared/types';
 import type { ReelFramingSample } from '../../shared/instagramFraming';
@@ -37,7 +39,7 @@ function brightnessFilter(brightness: number | undefined): string {
 // match this number so fadeouts and atrims land on the same beat as the
 // rendered video.
 function clipOutputDurationSec(clip: Clip): number {
-  return (clip.out - clip.in) / clip.speed;
+  return clipPlaybackDuration(clip);
 }
 
 // Build the audio half of the filter_complex when the clip has a backing
@@ -505,7 +507,7 @@ export function buildClipFfmpegArgs(
   // where -ss landed on a keyframe. Some players (notably older VLC builds)
   // misbehave on second playback when the file's first frame has a non-zero
   // PTS.
-  const setpts = clip.speed === 1 ? 'PTS-STARTPTS' : `(PTS-STARTPTS)/${fmt(clip.speed)}`;
+  const setpts = playbackSetpts(clip);
   const markerFilters = buildMarkerFilters(clip, source);
   // Watermark is placed AFTER markers so it sits on top of any focus marker
   // that happens to overlap the top-left corner — branding stays visible.
@@ -581,7 +583,7 @@ export function buildInstagramClipFfmpegArgs(
   const xPts = samples.map(s => ({ t: s.t, v: s.cx - side / 2 }));
   const xExpr = piecewiseExpr(xPts);
 
-  const setpts = clip.speed === 1 ? 'PTS-STARTPTS' : `(PTS-STARTPTS)/${fmt(clip.speed)}`;
+  const setpts = playbackSetpts(clip);
   // Markers are drawn in post-zoom space (buildMarkerFilters maps marker coords
   // through the same zoom), matching the standard export.
   const markerFilters = buildMarkerFilters(clip, source);

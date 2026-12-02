@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useProjectStore } from './state/projectStore';
 import { useSettings } from './state/settings';
 import { playerForShortcut, usePlayerProfiles } from './state/playerProfiles';
+import { togglePlayingBookmarkStar, promoteHighlightedBookmarkForShortcut } from './state/bookmarkShortcuts';
 import { PlayerProfilesModal } from './components/PlayerProfilesModal';
 import './styles/playerProfiles.css';
 import { previewClock } from './state/previewClock';
@@ -69,6 +70,8 @@ function Editor({ pastDue }: { pastDue: boolean }) {
 
   // Global shortcuts:
   //   B            — add a bookmark at the preview's current time
+  //   1            — toggle a star on the current bookmark during list playback
+  //   C            — promote the highlighted bookmark to a clip
   //   ← / →        — skip the playhead by the configured number of seconds
   //
   // Attached to `document` in the capture phase so a focused <video controls>
@@ -91,7 +94,26 @@ function Editor({ pastDue }: { pastDue: boolean }) {
       if (isTyping()) return;
       const st = useProjectStore.getState();
       if (!st.project) return;
+      if (e.key === 'Escape' && st.skillMarkingClipId) {
+        e.preventDefault();
+        st.armSkillMoment(null);
+        return;
+      }
       if (st.previewMode.kind === 'track-marker' || st.previewMode.kind === 'record-zoom') return;
+
+      const starred = togglePlayingBookmarkStar(e);
+      if (starred !== null) {
+        e.preventDefault();
+        setToast(starred ? 'Bookmark starred' : 'Bookmark star removed');
+        return;
+      }
+
+      const promotedClipId = promoteHighlightedBookmarkForShortcut(e);
+      if (promotedClipId) {
+        e.preventDefault();
+        setToast('Bookmark promoted to clip');
+        return;
+      }
 
       if (e.key === 'b' || e.key === 'B') {
         e.preventDefault();

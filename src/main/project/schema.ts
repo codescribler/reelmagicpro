@@ -40,6 +40,8 @@ const ReelPanPointSchema = z.object({
 });
 const ReelFramingSchema = z.object({
   panPath: z.array(ReelPanPointSchema),
+  replayPanPath: z.array(ReelPanPointSchema).optional(),
+  replayIn: z.number().finite().min(0).optional(),
 });
 const SourceSchema = z.object({
   path: z.string(),
@@ -55,7 +57,7 @@ const SourceVideoSchema = SourceSchema.extend({
   name: z.string().optional(),
 });
 const BackingTrackSchema = z.object({
-  sequenceAnchor: z.object({ index: z.number().int().min(0), sourceTime: z.number().finite() }).optional(),
+  sequenceAnchor: z.object({ index: z.number().int().min(0), sourceTime: z.number().finite(), replay: z.boolean().optional() }).optional(),
   path: z.string().min(1),
   volume: z.number().min(0).max(1),
   muteSource: z.boolean(),
@@ -68,11 +70,15 @@ const BackingTrackSchema = z.object({
 const CameraPathSchema = z.array(z.object({
   t: z.number().finite(), cx: z.number().finite(), cy: z.number().finite(), zoom: z.number().finite(),
 }));
+const SkillMomentSchema = z.object({ enabled: z.boolean(), time: z.number().finite().min(0),
+  cx: z.number().finite(), cy: z.number().finite() });
 const ClipSchema = z.object({
+  skillMoment: SkillMomentSchema.optional(),
   timingSource: z.object({
     zoom: z.object({ in: z.number().finite(), path: CameraPathSchema }).optional(),
     reel: z.object({ in: z.number().finite(), framing: ReelFramingSchema }).optional(),
-    music: z.object({ in: z.number().finite(), speed: z.number().positive(), track: BackingTrackSchema }).optional(),
+    music: z.object({ in: z.number().finite(), out: z.number().finite().optional(),
+      skillMoment: SkillMomentSchema.optional(), speed: z.number().positive(), track: BackingTrackSchema }).optional(),
   }).optional(),
   id: z.string().min(1),
   name: z.string(),
@@ -96,6 +102,8 @@ const NamedSequenceSchema = z.object({
 });
 const BookmarkSchema = z.object({
   id: z.string().min(1),
+  starred: z.boolean().optional(),
+  promotedClipId: z.string().min(1).optional(),
   time: z.number().min(0),
   label: z.string().optional(),
   createdAt: z.number(),

@@ -1,6 +1,7 @@
 import React, { useRef, useState } from 'react';
 import { useProjectStore } from '../state/projectStore';
 import { ClipFocusMarkers } from './ClipFocusMarkers';
+import { SkillMomentControls } from './SkillMomentControls';
 import type { Clip, BackingTrack } from '../../shared/types';
 import { resolveSourceForClip } from '../../shared/resolveSource';
 
@@ -153,6 +154,8 @@ export function ClipEditor({ clipId }: { clipId: string }) {
           Current: {clip.speed.toFixed(2)}×{clip.speed !== 1 ? ' (audio muted)' : ''}
         </div>
       </section>
+
+      <SkillMomentControls clip={clip} />
 
       <section className="step" ref={soundRef}>
         <h3 className="step-title">

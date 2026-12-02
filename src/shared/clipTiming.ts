@@ -1,5 +1,6 @@
 import type { BackingTrack, Clip, FocusMarker } from './types';
 import { trimZoomPath } from './dynamicZoom';
+import { presentationElapsed, presentationSourceAt, skillReplayRange } from './skillReplay';
 
 // Interpolate at a cut, rather than clamping discarded samples onto the same
 // timestamp. Extensions hold the nearest recorded position.
@@ -62,9 +63,23 @@ export function updateClipTiming(clip: Clip, patch: Partial<Clip>): Clip {
         offsetSec: timing.music.track.offsetSec, videoMomentSec: timing.music.track.videoMomentSec } };
     } else delete timing.music;
   }
-  if ('speed' in patch) delete timing.music;
   if ('focusMarkers' in patch) next.focusMarkers = next.focusMarkers.map(({ timingSource: _, ...m }) => m);
-  if (clip.timingSource) next.timingSource = timing;
+  const oldReplay = skillReplayRange(clip), newReplay = skillReplayRange(next);
+  const clockChanged = next.in !== clip.in || next.out !== clip.out || next.speed !== clip.speed
+    || oldReplay?.start !== newReplay?.start || oldReplay?.end !== newReplay?.end;
+  if (clockChanged && !('backingTrack' in patch) && clip.backingTrack) {
+    timing.music ??= { in: clip.in, out: clip.out, speed: clip.speed, skillMoment: clip.skillMoment, track: clip.backingTrack };
+    const baseline = timing.music;
+    const track = baseline.track;
+    const point = track.videoMomentSec === undefined ? undefined : presentationSourceAt({ ...clip,
+      in: baseline.in, out: baseline.out ?? clip.out, speed: baseline.speed, skillMoment: baseline.skillMoment }, track.videoMomentSec);
+    const inReplay = !!point?.replay && !!newReplay && point.time >= newReplay.start && point.time <= newReplay.end;
+    const visible = !!point && point.time >= next.in && point.time <= next.out && (!point.replay || inReplay);
+    const target = point ? presentationElapsed(next, point.time, inReplay) : undefined;
+    const delta = target !== undefined ? target - track.videoMomentSec! : -(next.in - baseline.in) / next.speed;
+    next.backingTrack = shiftMusicTiming(track, delta, visible ? target : undefined);
+  }
+  if (clip.timingSource || Object.keys(timing).length) next.timingSource = timing;
   if (next.in === clip.in && next.out === clip.out) return next;
   const duration = Math.max(0, next.out - next.in);
   if (!('zoomPath' in patch) && clip.zoomPath) {
@@ -81,14 +96,6 @@ export function updateClipTiming(clip: Clip, patch: Partial<Clip>): Clip {
     timing.reel ??= { in: clip.in, framing: clip.reelFraming };
     next.reelFraming = { ...clip.reelFraming,
       panPath: trimSpatialPath(timing.reel.framing.panPath, next.in - timing.reel.in, duration) };
-  }
-  if (!('backingTrack' in patch) && clip.backingTrack) {
-    timing.music ??= { in: clip.in, speed: clip.speed, track: clip.backingTrack };
-    const { track, in: originalIn, speed } = timing.music;
-    const sourceMoment = track.videoMomentSec === undefined ? undefined : originalIn + track.videoMomentSec * speed;
-    const moment = sourceMoment !== undefined && sourceMoment >= next.in && sourceMoment <= next.out
-      ? (sourceMoment - next.in) / next.speed : undefined;
-    next.backingTrack = shiftMusicTiming(track, -(next.in - originalIn) / next.speed, moment);
   }
   if (Object.keys(timing).length) next.timingSource = timing;
   return next;

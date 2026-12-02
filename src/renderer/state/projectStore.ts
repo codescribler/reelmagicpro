@@ -7,6 +7,12 @@ import { namedSequenceActions } from './namedSequenceActions';
 import type { NamedSequenceActions } from './namedSequenceActions';
 import { editSequenceClip, previewModeState, sequenceEntriesState } from './sequenceClipEditing';
 import type { SequenceEditContext } from './sequenceClipEditing';
+import { bookmarkPlaybackActions } from './bookmarkPlayback';
+import type { BookmarkPlaybackActions, BookmarkPreviewMode } from './bookmarkPlayback';
+import { bookmarkPromotionActions } from './bookmarkPromotion';
+import type { BookmarkPromotionActions } from './bookmarkPromotion';
+import { skillMomentActions } from './skillMomentActions';
+import type { SkillMomentActions } from './skillMomentActions';
 
 // Strip a SourceVideo down to the plain SourceMeta fields used by the
 // in-memory `project.sourceVideo` mirror. Matches parseAndClampProject's
@@ -22,6 +28,7 @@ function toSourceMeta(sv: { path: string; duration: number; width: number; heigh
 export type PreviewMode =
   | { kind: 'idle' }
   | { kind: 'source' }
+  | BookmarkPreviewMode
   | { kind: 'clip'; clipId: string }
   | { kind: 'sequence'; index: number }
   | { kind: 'set-zoom'; clipId: string }
@@ -29,7 +36,7 @@ export type PreviewMode =
   | { kind: 'track-marker'; clipId: string; markerId: string }
   | { kind: 'frame-reel'; clipId: string };
 
-export interface State extends NamedSequenceActions {
+export interface State extends NamedSequenceActions, BookmarkPlaybackActions, BookmarkPromotionActions, SkillMomentActions {
   project: Project | null;
   projectPath: string | null;
   dirty: boolean;
@@ -148,6 +155,9 @@ function newBookmarkId(): string {
 
 export const useProjectStore = create<State>((set, get) => ({
   ...namedSequenceActions(set, get),
+  ...bookmarkPlaybackActions(set, get),
+  ...bookmarkPromotionActions(set, get),
+  ...skillMomentActions(set, get),
   project: null,
   projectPath: null,
   dirty: false,
@@ -160,6 +170,10 @@ export const useProjectStore = create<State>((set, get) => ({
   activeSourceId: null,
 
   setProject: (p, path) => set(state => ({
+    bookmarkPlaybackStartId: null,
+    highlightedBookmarkId: null,
+    skillMarkingClipId: null,
+    skillReplayRequest: null,
     // Normalize on entry so older project files (or a stale main bundle
     // that hasn't picked up the bookmarks schema default yet) can't crash
     // the renderer with `project.bookmarks` being undefined.
@@ -416,7 +430,7 @@ export const useProjectStore = create<State>((set, get) => ({
   },
   selectClip: (id) => set(state => {
     if (id === null) {
-      return { selectedClipId: null, sequenceEditContext: null, previewMode: { kind: 'source' } };
+      return { selectedClipId: null, sequenceEditContext: null, skillMarkingClipId: null, previewMode: { kind: 'source' } };
     }
     // Selecting a clip from a different source auto-switches the active
     // source — otherwise the preview would still be loaded with the wrong
@@ -426,6 +440,7 @@ export const useProjectStore = create<State>((set, get) => ({
     const clipSourceId = clip?.sourceId ?? primaryId;
     const patch: Partial<State> = {
       selectedClipId: id,
+      skillMarkingClipId: null,
       sequenceEditContext: null,
       previewMode: { kind: 'clip', clipId: id },
     };
@@ -434,8 +449,8 @@ export const useProjectStore = create<State>((set, get) => ({
     }
     return patch;
   }),
-  viewSource: () => set({ selectedClipId: null, sequenceEditContext: null, previewMode: { kind: 'source' } }),
-  setPreviewMode: (m) => set(state => previewModeState(state, m)),
+  viewSource: () => set({ selectedClipId: null, sequenceEditContext: null, skillMarkingClipId: null, previewMode: { kind: 'source' } }),
+  setPreviewMode: (m) => set(state => ({ ...previewModeState(state, m), skillMarkingClipId: null })),
   replayToken: 0,
   replayClip: () => set(state => ({ replayToken: state.replayToken + 1 })),
   appendToSequence: (clipId) => set(state => state.project ? ({
@@ -563,7 +578,7 @@ export const useProjectStore = create<State>((set, get) => ({
     if (!state.project) return state;
     const clips = state.project.clips.map(c => {
       if (c.id !== clipId) return c;
-      const next = { ...c };
+      const next = updateClipTiming(c, { reelFraming: framing });
       if (framing) next.reelFraming = framing;
       else delete next.reelFraming;
       return next;
@@ -625,10 +640,14 @@ export const useProjectStore = create<State>((set, get) => ({
   deleteBookmark: (id) => set(state => state.project ? ({
     project: { ...state.project, bookmarks: state.project.bookmarks.filter(b => b.id !== id) },
     dirty: true,
+    ...(state.previewMode.kind === 'bookmarks' && state.previewMode.bookmarkIds[state.previewMode.index] === id
+      ? { previewMode: { kind: 'source' as const }, pauseRequest: { token: (state.pauseRequest?.token ?? 0) + 1 } }
+      : {}),
   }) : state),
 
   seekRequest: null,
   requestSeek: (time) => set(state => ({
+    skillMarkingClipId: null,
     selectedClipId: null,
     sequenceEditContext: null,
     previewMode: { kind: 'source' },

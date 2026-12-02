@@ -52,9 +52,11 @@ export function RightPanel({ onExport, onManagePlayers }: {
         </TabButton>
       </div>
       <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-        {tab === 'clips'
-          ? (selectedClipId ? <ClipDetail onExport={onExport} /> : <ClipList />)
-          : <BookmarkList onManagePlayers={onManagePlayers} />}
+        {tab === 'clips' && (selectedClipId ? <ClipDetail onExport={onExport} /> : <ClipList />)}
+        {/* Retain the selected player and the DOM's scroll position across tabs. */}
+        <div style={{ display: tab === 'bookmarks' ? 'flex' : 'none', flex: 1, minHeight: 0, flexDirection: 'column' }}>
+          <BookmarkList key={project?.sources[0]?.id ?? 'empty'} active={tab === 'bookmarks'} onManagePlayers={onManagePlayers} />
+        </div>
       </div>
     </div>
   );

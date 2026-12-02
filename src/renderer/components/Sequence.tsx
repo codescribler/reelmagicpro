@@ -7,6 +7,7 @@ import type { Project } from '../../shared/types';
 import { useSequenceDrag } from '../lib/sequenceDrag';
 import '../styles/sequenceDrag.css';
 import { SequenceLibrary } from './SequenceLibrary';
+import { presentationDuration } from '../../shared/skillReplay';
 
 function fmtTime(s: number): string {
   const m = Math.floor(s / 60);
@@ -22,7 +23,7 @@ function totalSequenceDurationSec(project: Project): number {
   let total = 0;
   for (const entry of project.sequence) {
     const c = project.clips.find(cl => cl.id === entry.clipId);
-    if (c) total += (c.out - c.in) / Math.max(0.01, c.speed);
+    if (c) total += presentationDuration(c);
   }
   return total;
 }
